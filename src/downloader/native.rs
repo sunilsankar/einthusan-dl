@@ -1,7 +1,7 @@
 use futures_util::{future::join_all, stream, StreamExt};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -77,10 +77,7 @@ impl NativeDownloader {
             .await?;
 
         match response.status() {
-            reqwest::StatusCode::OK => {
-                self.download_full_response(response, filename).await?;
-                Ok(true)
-            }
+            reqwest::StatusCode::OK => self.download_full_response(response, filename).await?,
             reqwest::StatusCode::PARTIAL_CONTENT => {
                 let total = response
                     .headers()
@@ -92,13 +89,18 @@ impl NativeDownloader {
                     })?;
 
                 self.download_fragments(url, filename, total).await?;
-                Ok(true)
             }
             status => {
                 warn!("Download request returned HTTP {status}");
-                Ok(false)
+                return Ok(false);
             }
         }
+
+        // MP4 files start with the ftyp box; its absence means the wrong content arrived
+        if !is_mp4(filename) {
+            warn!("integrity check: {filename} has no MP4 ftyp header, file may be corrupt");
+        }
+        Ok(true)
     }
 
     async fn download_hls_once(&self, url: &str, filename: &str) -> Result<bool, AppError> {
@@ -154,6 +156,15 @@ impl NativeDownloader {
             let _ = std::fs::remove_file(part_path);
         }
         out.flush()?;
+        drop(out);
+
+        // Structural check: every packet must be a whole 188-byte MPEG-TS packet with
+        // the 0x47 sync byte. Keeps the file on failure; it may still play.
+        if let Err(e) = verify_ts_sync(filename) {
+            warn!("integrity check failed: {e}; keeping {filename}");
+        } else {
+            info!("integrity check passed: {filename} is whole MPEG-TS packets");
+        }
         Ok(true)
     }
 
@@ -215,6 +226,19 @@ impl NativeDownloader {
         file.flush()?;
         if received == 0 {
             return Err(AppError::Parse(format!("segment {url} was empty")));
+        }
+        // MPEG-TS packets are 188 bytes and start with the 0x47 sync byte
+        if !received.is_multiple_of(188) {
+            return Err(AppError::Parse(format!(
+                "segment {url} is not whole MPEG-TS packets ({received} bytes)"
+            )));
+        }
+        let mut head = [0u8; 1];
+        File::open(part_path)?.read_exact(&mut head)?;
+        if head[0] != 0x47 {
+            return Err(AppError::Parse(format!(
+                "segment {url} does not start with the MPEG-TS sync byte"
+            )));
         }
 
         let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
@@ -451,6 +475,41 @@ fn parse_content_range_total(value: &str) -> Option<u64> {
     (total != "*").then(|| total.parse().ok()).flatten()
 }
 
+// shortcut: structural checks only — Einthusan sends no checksum to compare against,
+// so bit-flips that keep the packet structure go unnoticed; upgrade to hashing if the
+// server ever provides one
+fn verify_ts_sync(path: &str) -> Result<(), AppError> {
+    let mut file = BufReader::with_capacity(1024 * 1024, File::open(path)?);
+    let mut index = 0usize;
+    loop {
+        let available = file.fill_buf()?;
+        if available.is_empty() {
+            return Ok(());
+        }
+        // fill_buf drains the file, so fewer than a full packet left means truncation
+        if available.len() < 188 {
+            return Err(AppError::Parse(format!(
+                "file truncated at packet #{index} in {path}"
+            )));
+        }
+        if available[0] != 0x47 {
+            return Err(AppError::Parse(format!(
+                "invalid MPEG-TS sync byte at packet #{index} in {path}"
+            )));
+        }
+        file.consume(188);
+        index += 1;
+    }
+}
+
+fn is_mp4(path: &str) -> bool {
+    let mut header = [0u8; 12];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .map(|_| &header[4..8] == b"ftyp")
+        .unwrap_or(false)
+}
+
 fn parse_hls_segments(playlist: &str, playlist_url: &str) -> Result<Vec<String>, AppError> {
     let base = reqwest::Url::parse(playlist_url)
         .map_err(|e| AppError::Parse(format!("Invalid HLS playlist URL: {e}")))?;
@@ -478,7 +537,10 @@ fn parse_hls_segments(playlist: &str, playlist_url: &str) -> Result<Vec<String>,
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_content_range_total, parse_hls_segments, split_ranges, FRAGMENT_ATTEMPTS};
+    use super::{
+        is_mp4, parse_content_range_total, parse_hls_segments, split_ranges, verify_ts_sync,
+        FRAGMENT_ATTEMPTS,
+    };
 
     #[test]
     fn hls_playlist_resolves_relative_segments() {
@@ -546,5 +608,51 @@ mod tests {
     #[test]
     fn fragment_retries_are_bounded() {
         assert_eq!(FRAGMENT_ATTEMPTS, 3);
+    }
+
+    #[test]
+    fn ts_sync_check_validates_packet_structure() {
+        let dir =
+            std::env::temp_dir().join(format!("einthusan-dl-ts-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good = dir.join("good.ts");
+        let mut bytes = vec![0x00u8; 188 * 3];
+        for packet in 0..3 {
+            bytes[packet * 188] = 0x47;
+        }
+        std::fs::write(&good, &bytes).unwrap();
+        assert!(verify_ts_sync(good.to_str().unwrap()).is_ok());
+
+        let truncated = dir.join("truncated.ts");
+        std::fs::write(&truncated, &bytes[..188 + 100]).unwrap();
+        assert!(verify_ts_sync(truncated.to_str().unwrap()).is_err());
+
+        let corrupt = dir.join("corrupt.ts");
+        let mut bad = bytes.clone();
+        bad[188] = 0x00;
+        std::fs::write(&corrupt, &bad).unwrap();
+        assert!(verify_ts_sync(corrupt.to_str().unwrap()).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mp4_header_check_reads_ftyp_box() {
+        let dir =
+            std::env::temp_dir().join(format!("einthusan-dl-mp4-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good = dir.join("good.mp4");
+        let mut header = vec![0u8; 12];
+        header[4..8].copy_from_slice(b"ftyp");
+        std::fs::write(&good, &header).unwrap();
+        assert!(is_mp4(good.to_str().unwrap()));
+
+        let short = dir.join("short.mp4");
+        std::fs::write(&short, b"tiny").unwrap();
+        assert!(!is_mp4(short.to_str().unwrap()));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
