@@ -1,8 +1,9 @@
-use futures_util::{future::join_all, StreamExt};
+use futures_util::{future::join_all, stream, StreamExt};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{error, info, warn};
@@ -12,10 +13,12 @@ use crate::error::AppError;
 
 const MAX_ATTEMPTS: u32 = 5;
 const FRAGMENT_ATTEMPTS: u32 = 3;
+// shortcut: one segment per ~5s; 10_000 parts covers ~14h of video, raise if longer content appears
+const MAX_HLS_SEGMENTS: usize = 10_000;
 
 pub struct NativeDownloader {
     client: reqwest::Client,
-    fragments: usize,
+    pub(crate) fragments: usize,
 }
 
 impl NativeDownloader {
@@ -62,6 +65,10 @@ impl NativeDownloader {
     }
 
     async fn download_once(&self, url: &str, filename: &str) -> Result<bool, AppError> {
+        if url.ends_with(".m3u8") {
+            return self.download_hls_once(url, filename).await;
+        }
+
         let response = self
             .client
             .get(url)
@@ -90,6 +97,138 @@ impl NativeDownloader {
             status => {
                 warn!("Download request returned HTTP {status}");
                 Ok(false)
+            }
+        }
+    }
+
+    async fn download_hls_once(&self, url: &str, filename: &str) -> Result<bool, AppError> {
+        let playlist_resp = self.client.get(url).send().await?;
+        if !playlist_resp.status().is_success() {
+            warn!(
+                "HLS playlist request returned HTTP {}",
+                playlist_resp.status()
+            );
+            return Ok(false);
+        }
+        let playlist = playlist_resp.text().await?;
+        let segments = parse_hls_segments(&playlist, url)?;
+        let total = segments.len();
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
+
+        let mut results = stream::iter(segments.iter().enumerate())
+            .map(|(index, seg_url)| {
+                let part_path = format!("{filename}.part{index:06}");
+                self.download_hls_segment(seg_url, part_path, Arc::clone(&completed), total)
+            })
+            .buffer_unordered(self.fragments);
+
+        while let Some(result) = tokio::select! {
+            biased;
+            _ = &mut ctrl_c => {
+                info!("Keyboard Interrupt -- Removing partial file: {}", filename);
+                let _ = std::fs::remove_file(filename);
+                self.cleanup_hls_parts(filename);
+                std::process::exit(130);
+            }
+            result = results.next() => result,
+        } {
+            if let Err(error) = result {
+                let _ = std::fs::remove_file(filename);
+                self.cleanup_hls_parts(filename);
+                return Err(error);
+            }
+        }
+        println!();
+
+        // Concatenate parts in order into the final file
+        let raw_file = File::create(Path::new(filename))?;
+        let mut out = std::io::BufWriter::with_capacity(1024 * 1024, raw_file);
+        for index in 0..total {
+            let part_path = format!("{filename}.part{index:06}");
+            let mut part = File::open(&part_path)?;
+            std::io::copy(&mut part, &mut out)?;
+            drop(part);
+            let _ = std::fs::remove_file(part_path);
+        }
+        out.flush()?;
+        Ok(true)
+    }
+
+    async fn download_hls_segment(
+        &self,
+        url: &str,
+        part_path: String,
+        completed: Arc<AtomicUsize>,
+        total: usize,
+    ) -> Result<(), AppError> {
+        let mut last_error = None;
+
+        for attempt in 0..FRAGMENT_ATTEMPTS {
+            match self
+                .download_hls_segment_once(url, &part_path, Arc::clone(&completed), total)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    warn!(
+                        "HLS segment {url} failed (attempt {}/{}): {error}",
+                        attempt + 1,
+                        FRAGMENT_ATTEMPTS
+                    );
+                    last_error = Some(error);
+                    if attempt + 1 < FRAGMENT_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_secs(2u64.pow(attempt + 1))).await;
+                    }
+                }
+            }
+        }
+
+        Err(last_error.expect("fragment attempts must be non-empty"))
+    }
+
+    async fn download_hls_segment_once(
+        &self,
+        url: &str,
+        part_path: &str,
+        completed: Arc<AtomicUsize>,
+        total: usize,
+    ) -> Result<(), AppError> {
+        let response = self.client.get(url).send().await?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(AppError::Parse(format!(
+                "segment request returned HTTP {}",
+                response.status()
+            )));
+        }
+
+        let mut file = File::create(Path::new(part_path))?;
+        let mut stream = response.bytes_stream();
+        let mut received = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(AppError::Http)?;
+            file.write_all(&chunk)?;
+            received += chunk.len() as u64;
+        }
+        file.flush()?;
+        if received == 0 {
+            return Err(AppError::Parse(format!("segment {url} was empty")));
+        }
+
+        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+        print!("\rDownloaded {done}/{total} segments");
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+        Ok(())
+    }
+
+    fn cleanup_hls_parts(&self, filename: &str) {
+        for index in 0..MAX_HLS_SEGMENTS {
+            let path = format!("{filename}.part{index:06}");
+            if Path::new(&path).exists() {
+                let _ = std::fs::remove_file(path);
             }
         }
     }
@@ -312,9 +451,57 @@ fn parse_content_range_total(value: &str) -> Option<u64> {
     (total != "*").then(|| total.parse().ok()).flatten()
 }
 
+fn parse_hls_segments(playlist: &str, playlist_url: &str) -> Result<Vec<String>, AppError> {
+    let base = reqwest::Url::parse(playlist_url)
+        .map_err(|e| AppError::Parse(format!("Invalid HLS playlist URL: {e}")))?;
+    let mut segments = Vec::new();
+
+    for line in playlist.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let url = base
+            .join(line)
+            .map_err(|e| AppError::Parse(format!("Invalid segment URI {line}: {e}")))?
+            .to_string();
+        segments.push(url);
+    }
+
+    if segments.is_empty() {
+        return Err(AppError::Parse(
+            "HLS playlist contains no media segments".into(),
+        ));
+    }
+    Ok(segments)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{parse_content_range_total, split_ranges, FRAGMENT_ATTEMPTS};
+    use super::{parse_content_range_total, parse_hls_segments, split_ranges, FRAGMENT_ATTEMPTS};
+
+    #[test]
+    fn hls_playlist_resolves_relative_segments() {
+        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5.000,\nseg-1-v1-a1.ts\n\n#EXTINF:5.000,\nhttps://cdn.example.com/seg-2.ts\n";
+        let segments = parse_hls_segments(
+            playlist,
+            "https://cdn1.einthusan.io/h/token/123/n/etv/content/D2x8f.mp4/index.m3u8",
+        )
+        .expect("parse failed");
+        assert_eq!(
+            segments,
+            vec![
+                "https://cdn1.einthusan.io/h/token/123/n/etv/content/D2x8f.mp4/seg-1-v1-a1.ts",
+                "https://cdn.example.com/seg-2.ts",
+            ]
+        );
+    }
+
+    #[test]
+    fn hls_playlist_without_segments_errors() {
+        let playlist = "#EXTM3U\n#EXT-X-ENDLIST\n";
+        assert!(parse_hls_segments(playlist, "https://cdn1.einthusan.io/x/index.m3u8").is_err());
+    }
 
     #[test]
     fn split_ranges_cover_file_without_gaps() {

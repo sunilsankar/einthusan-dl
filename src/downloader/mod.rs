@@ -32,6 +32,17 @@ impl DownloaderKind {
     }
 
     pub async fn download(&self, url: &str, filename: &str) -> Result<bool, AppError> {
+        if url.ends_with(".m3u8") {
+            // HLS playlists always use the native engine: wget/curl can't concat segments
+            let fragments = match self {
+                Self::Native(d) => d.fragments,
+                Self::External(_) => 4,
+            };
+            return NativeDownloader::new(fragments)?
+                .download(url, filename)
+                .await;
+        }
+
         match self {
             Self::Native(d) => d.download(url, filename).await,
             Self::External(d) => d.download(url, filename),

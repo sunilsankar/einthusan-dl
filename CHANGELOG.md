@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.3] - 2026-12-08
+
+- Fix: Einthusan is HLS-only now — the player endpoint no longer returns an MP4 link.
+  Fall back to the HLS (.m3u8) link and download all segments natively, even with `--wget`/`--curl`.
+- Remux HLS downloads to `.mp4` automatically when ffmpeg is installed; otherwise save as
+  `.ts` with a hint to install ffmpeg.
+
 ## [2.0.2] - 2026-11-23
 
 - `--plot` prints only the plot (page-fetch log line suppressed).
@@ -16,5 +23,6 @@ All notable changes to this project will be documented in this file.
 - Add `--version` flag.
 - Security: update `url` to 2.5.9 (fixes RUSTSEC-2026-0592).
 
+[2.0.3]: https://github.com/sunilsankar/einthusan-dl/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/sunilsankar/einthusan-dl/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/sunilsankar/einthusan-dl/compare/v2.0.0...v2.0.1
