@@ -142,17 +142,31 @@ impl NativeDownloader {
         progress.lock().expect("progress mutex poisoned").stop();
 
         // Concatenate parts in order into the final file
+        info!("Concatenating {total} segments...");
+        let concat_progress = Arc::new(Mutex::new(DownloadProgress::new_units(total as u64)));
+        concat_progress
+            .lock()
+            .expect("progress mutex poisoned")
+            .start();
         let raw_file = File::create(Path::new(filename))?;
         let mut out = std::io::BufWriter::with_capacity(1024 * 1024, raw_file);
         for index in 0..total {
             let part_path = format!("{filename}.part{index:06}");
             let mut part = File::open(&part_path)?;
-            std::io::copy(&mut part, &mut out)?;
+            let copied = std::io::copy(&mut part, &mut out)?;
             drop(part);
             let _ = std::fs::remove_file(part_path);
+            concat_progress
+                .lock()
+                .expect("progress mutex poisoned")
+                .read_units(1, copied);
         }
         out.flush()?;
         drop(out);
+        concat_progress
+            .lock()
+            .expect("progress mutex poisoned")
+            .stop();
 
         Ok(true)
     }
