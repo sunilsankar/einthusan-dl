@@ -9,6 +9,9 @@ A fast, standalone movie downloader for [Einthusan][1], rewritten in **Rust** ðŸ
 - **Fast & Lightweight**: Single ~4.4MB native binary, instant startup (~270ms vs >2.4s previously).
 - **Zero Runtime Dependencies**: Pure static Rust binary using modern async I/O.
 - **Multiple Download Engines**: Built-in native downloader with retry backoff and progress bar, plus optional external `--wget` and `--curl` support.
+- **HLS Support**: Einthusan now serves HLS-only streams; segments download concurrently and are joined into a single file.
+- **Optional MP4 Remux**: With `ffmpeg` installed, HLS downloads are automatically remuxed to `.mp4`; without it, you get a playable `.ts` file.
+- **Integrity Check**: Every download is structurally verified (MPEG-TS packet structure / MP4 header) before it is reported as complete.
 - **Batch Processing**: Download multiple movie URLs sequentially in one run.
 - **Movie Plot Output**: Use `--plot` to print the plot from the movie page.
 - **Tunable Parallelism**: Use `--fragments <N>` to set the number of concurrent download fragments (default: 4).
@@ -34,6 +37,11 @@ cargo build --release
 # Optionally install to your cargo bin path (~/.cargo/bin)
 cargo install --path .
 ```
+
+> **MP4 output requires ffmpeg.** Einthusan streams are HLS (MPEG-TS). If `ffmpeg` is on your
+> PATH, downloads are remuxed to `.mp4` automatically; without it you get a playable `.ts` file
+> and a hint to install ffmpeg. Install it with `brew install ffmpeg` (macOS) or
+> `apt install ffmpeg` (Debian/Ubuntu).
 
 ## Usage
 
@@ -82,6 +90,13 @@ einthusan-dl --version
    ```
 
 ## Release Notes
+
+### v2.0.3
+
+- Einthusan now serves HLS-only streams; the downloader falls back to the HLS link and joins segments into one file.
+- With `ffmpeg` installed, HLS downloads are remuxed to `.mp4`; otherwise saved as `.ts`.
+- Progress bar for HLS downloads (percent by segment count, plus size and speed).
+- Integrity check: MPEG-TS packet structure (per segment and after joining) and MP4 header verification.
 
 ### v2.0.2
 

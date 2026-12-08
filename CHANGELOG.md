@@ -8,6 +8,8 @@ All notable changes to this project will be documented in this file.
   Fall back to the HLS (.m3u8) link and download all segments natively, even with `--wget`/`--curl`.
 - Remux HLS downloads to `.mp4` automatically when ffmpeg is installed; otherwise save as
   `.ts` with a hint to install ffmpeg.
+- Progress bar for HLS downloads (percent by segment count, plus size and speed).
+- Integrity check: MPEG-TS packet structure (per segment and after joining) and MP4 header verification.
 
 ## [2.0.2] - 2026-11-23
 
