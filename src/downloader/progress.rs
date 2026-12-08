@@ -23,6 +23,8 @@ pub struct DownloadProgress {
     current: u64,
     fragment_current: Vec<u64>,
     fragment_totals: Vec<u64>,
+    unit_total: Option<u64>,
+    unit_current: u64,
     start: Option<Instant>,
     now: Option<Instant>,
     finished: bool,
@@ -40,6 +42,8 @@ impl DownloadProgress {
             current: 0,
             fragment_current: Vec::new(),
             fragment_totals: Vec::new(),
+            unit_total: None,
+            unit_current: 0,
             start: None,
             now: None,
             finished: false,
@@ -53,6 +57,23 @@ impl DownloadProgress {
             current: 0,
             fragment_current: vec![0; fragment_totals.len()],
             fragment_totals,
+            unit_total: None,
+            unit_current: 0,
+            start: None,
+            now: None,
+            finished: false,
+        }
+    }
+
+    // Unit-based percent (e.g. HLS segments) while byte totals stay unknown
+    pub fn new_units(total_units: u64) -> Self {
+        Self {
+            total: None,
+            current: 0,
+            fragment_current: Vec::new(),
+            fragment_totals: Vec::new(),
+            unit_total: Some(total_units),
+            unit_current: 0,
             start: None,
             now: None,
             finished: false,
@@ -66,6 +87,12 @@ impl DownloadProgress {
     }
 
     pub fn read(&mut self, bytes: u64) {
+        self.current += bytes;
+        self.report_if_due();
+    }
+
+    pub fn read_units(&mut self, units: u64, bytes: u64) {
+        self.unit_current += units;
         self.current += bytes;
         self.report_if_due();
     }
@@ -98,6 +125,17 @@ impl DownloadProgress {
     }
 
     fn calc_percent(&self) -> String {
+        // unit-based progress (e.g. HLS segments) computes percent from units, not bytes
+        if let Some(total_units) = self.unit_total {
+            if total_units == 0 {
+                return "--%".to_string();
+            }
+            let percentage = ((self.unit_current as f64 / total_units as f64) * 100.0) as u64;
+            let done = (percentage / 2) as usize;
+            let hashes = "#".repeat(done);
+            return format!("[{: <50}] {}%", hashes, percentage);
+        }
+
         let total = match self.total {
             Some(t) if t > 0 => t,
             _ => return "--%".to_string(),
@@ -146,7 +184,15 @@ impl DownloadProgress {
 
     pub fn report_progress(&self) {
         let percent = self.calc_percent();
-        let total = format_bytes(self.total);
+        let total = match self.unit_total {
+            Some(total_units) => format!(
+                "{}/{} segments ({})",
+                self.unit_current,
+                total_units,
+                format_bytes(Some(self.current))
+            ),
+            None => format_bytes(self.total),
+        };
         let speed = self.calc_speed();
         let total_speed_report = format!("{} at {}", total, speed);
 
@@ -172,5 +218,15 @@ mod tests {
         progress.read_fragment(1, 25);
 
         assert_eq!(progress.calc_percent(), "[#####     ][###       ] 37%");
+    }
+
+    #[test]
+    fn unit_progress_reports_segments() {
+        let mut progress = DownloadProgress::new_units(100);
+        progress.read_units(45, 1000);
+
+        let percent = progress.calc_percent();
+        assert!(percent.starts_with("[######################"), "{percent}");
+        assert!(percent.contains("45%"), "{percent}");
     }
 }

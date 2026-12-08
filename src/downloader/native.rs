@@ -3,7 +3,6 @@ use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{error, info, warn};
@@ -115,7 +114,8 @@ impl NativeDownloader {
         let playlist = playlist_resp.text().await?;
         let segments = parse_hls_segments(&playlist, url)?;
         let total = segments.len();
-        let completed = Arc::new(AtomicUsize::new(0));
+        let progress = Arc::new(Mutex::new(DownloadProgress::new_units(total as u64)));
+        progress.lock().expect("progress mutex poisoned").start();
 
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
@@ -123,7 +123,7 @@ impl NativeDownloader {
         let mut results = stream::iter(segments.iter().enumerate())
             .map(|(index, seg_url)| {
                 let part_path = format!("{filename}.part{index:06}");
-                self.download_hls_segment(seg_url, part_path, Arc::clone(&completed), total)
+                self.download_hls_segment(seg_url, part_path, Arc::clone(&progress))
             })
             .buffer_unordered(self.fragments);
 
@@ -143,7 +143,7 @@ impl NativeDownloader {
                 return Err(error);
             }
         }
-        println!();
+        progress.lock().expect("progress mutex poisoned").stop();
 
         // Concatenate parts in order into the final file
         let raw_file = File::create(Path::new(filename))?;
@@ -172,14 +172,13 @@ impl NativeDownloader {
         &self,
         url: &str,
         part_path: String,
-        completed: Arc<AtomicUsize>,
-        total: usize,
+        progress: Arc<Mutex<DownloadProgress>>,
     ) -> Result<(), AppError> {
         let mut last_error = None;
 
         for attempt in 0..FRAGMENT_ATTEMPTS {
             match self
-                .download_hls_segment_once(url, &part_path, Arc::clone(&completed), total)
+                .download_hls_segment_once(url, &part_path, Arc::clone(&progress))
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -204,8 +203,7 @@ impl NativeDownloader {
         &self,
         url: &str,
         part_path: &str,
-        completed: Arc<AtomicUsize>,
-        total: usize,
+        progress: Arc<Mutex<DownloadProgress>>,
     ) -> Result<(), AppError> {
         let response = self.client.get(url).send().await?;
         if response.status() != reqwest::StatusCode::OK {
@@ -241,10 +239,10 @@ impl NativeDownloader {
             )));
         }
 
-        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-        print!("\rDownloaded {done}/{total} segments");
-        use std::io::Write as _;
-        let _ = std::io::stdout().flush();
+        progress
+            .lock()
+            .expect("progress mutex poisoned")
+            .read_units(1, received);
         Ok(())
     }
 
