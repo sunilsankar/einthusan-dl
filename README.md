@@ -10,8 +10,7 @@ A fast, standalone movie downloader for [Einthusan][1], rewritten in **Rust** ðŸ
 - **Zero Runtime Dependencies**: Pure static Rust binary using modern async I/O.
 - **Multiple Download Engines**: Built-in native downloader with retry backoff and progress bar, plus optional external `--wget` and `--curl` support.
 - **HLS Support**: Einthusan now serves HLS-only streams; segments download concurrently and are joined into a single file.
-- **Optional MP4 Remux**: With `ffmpeg` installed, HLS downloads are automatically remuxed to `.mp4`; without it, you get a playable `.ts` file.
-- **Integrity Check**: Every download is structurally verified (MPEG-TS packet structure / MP4 header) before it is reported as complete.
+- **Optional MP4 Remux**: With `ffmpeg` installed, HLS downloads are automatically remuxed to `.mp4` (with a progress bar); without it, you get a playable `.ts` file.
 - **Batch Processing**: Download multiple movie URLs sequentially in one run.
 - **Movie Plot Output**: Use `--plot` to print the plot from the movie page.
 - **Tunable Parallelism**: Use `--fragments <N>` to set the number of concurrent download fragments (default: 4).
@@ -96,7 +95,7 @@ einthusan-dl --version
 - Einthusan now serves HLS-only streams; the downloader falls back to the HLS link and joins segments into one file.
 - With `ffmpeg` installed, HLS downloads are remuxed to `.mp4`; otherwise saved as `.ts`.
 - Progress bar for HLS downloads (percent by segment count, plus size and speed).
-- Integrity check: MPEG-TS packet structure (per segment and after joining) and MP4 header verification.
+- MP4 remux with ffmpeg shows a progress bar (and falls back to keeping the `.ts` if ffmpeg is missing).
 
 ### v2.0.2
 

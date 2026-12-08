@@ -9,7 +9,7 @@ All notable changes to this project will be documented in this file.
 - Remux HLS downloads to `.mp4` automatically when ffmpeg is installed; otherwise save as
   `.ts` with a hint to install ffmpeg.
 - Progress bar for HLS downloads (percent by segment count, plus size and speed).
-- Integrity check: MPEG-TS packet structure (per segment and after joining) and MP4 header verification.
+- MP4 remux with ffmpeg shows a progress bar (and falls back to keeping the `.ts` if ffmpeg is missing).
 
 ## [2.0.2] - 2026-11-23
 

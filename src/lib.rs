@@ -8,7 +8,10 @@ pub mod logging;
 pub mod scraper;
 
 use std::fs;
-use std::process::Command;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
@@ -127,6 +130,7 @@ async fn process_single_movie(
 
             if success {
                 if remux {
+                    info!("ffmpeg found — converting {download_target} to MP4...");
                     match remux_ts_to_mp4(&download_target, &filename_str) {
                         Ok(true) => {
                             fs::remove_file(&download_target)?;
@@ -167,35 +171,105 @@ fn ffmpeg_available() -> bool {
 fn remux_ts_to_mp4(ts_path: &str, mp4_path: &str) -> Result<bool, AppError> {
     let base: &[&str] = &["-y", "-i", ts_path, "-c", "copy"];
 
-    let status = Command::new("ffmpeg")
+    if run_ffmpeg(base, &["-bsf:a", "aac_adtstoasc"], mp4_path)? {
+        return Ok(true);
+    }
+
+    // AAC in MPEG-TS needs the adts->asc filter for valid MP4; retry without it
+    // (e.g. non-AAC audio) so any stream can still be remuxed.
+    run_ffmpeg(base, &[], mp4_path)
+}
+
+fn run_ffmpeg(base: &[&str], extra: &[&str], mp4_path: &str) -> Result<bool, AppError> {
+    // -progress pipe:1 -> out_time_us on stdout; Duration comes from stderr.
+    // -loglevel info is required for the Duration line; stderr is drained silently.
+    let mut child = Command::new("ffmpeg")
         .args(base)
+        .args(extra)
         .args([
-            "-bsf:a",
-            "aac_adtstoasc",
             "-hide_banner",
             "-loglevel",
-            "error",
+            "info",
+            "-progress",
+            "pipe:1",
             mp4_path,
         ])
-        .status()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| {
             AppError::Io(std::io::Error::new(
                 e.kind(),
                 format!("{e}. Is ffmpeg installed and on PATH?"),
             ))
         })?;
-    if status.success() {
-        return Ok(true);
-    }
 
-    // AAC in MPEG-TS needs the adts->asc filter for valid MP4; retry without it
-    // (e.g. non-AAC audio) so any stream can still be remuxed.
-    Command::new("ffmpeg")
-        .args(base)
-        .args(["-hide_banner", "-loglevel", "error", mp4_path])
-        .status()
-        .map(|s| s.success())
-        .map_err(AppError::Io)
+    let (total_tx, total_rx) = mpsc::channel::<u64>();
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| AppError::Io(std::io::Error::other("ffmpeg stderr pipe missing")))?;
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(total_us) = parse_ffmpeg_duration(&line) {
+                let _ = total_tx.send(total_us);
+            }
+            line.clear();
+        }
+    });
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AppError::Io(std::io::Error::other("ffmpeg stdout pipe missing")))?;
+    let mut total_us = None;
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        if total_us.is_none() {
+            if let Ok(total) = total_rx.try_recv() {
+                total_us = Some(total);
+            }
+        }
+        if let Some(value) = line.strip_prefix("out_time_us=") {
+            render_remux_progress(total_us, value.parse().unwrap_or(0));
+        }
+    }
+    let status = child.wait().map_err(AppError::Io)?;
+    println!();
+    Ok(status.success())
+}
+
+fn parse_ffmpeg_duration(line: &str) -> Option<u64> {
+    let value = line.strip_prefix("  Duration: ")?;
+    let (hms, fraction) = value.split_once('.')?;
+    let fraction = fraction.split(',').next()?; // ", start: ..." follows the fraction
+    let mut parts = hms.split(':');
+    let hours: u64 = parts.next()?.parse().ok()?;
+    let minutes: u64 = parts.next()?.parse().ok()?;
+    let seconds: u64 = parts.next()?.parse().ok()?;
+    let fraction = fraction.get(..6).unwrap_or(fraction);
+    let fraction_value: u64 = fraction.parse().ok()?;
+    let micros = fraction_value * 10u64.pow((6 - fraction.len()) as u32);
+    Some((hours * 3600 + minutes * 60 + seconds) * 1_000_000 + micros)
+}
+
+fn render_remux_progress(total_us: Option<u64>, current_us: u64) {
+    const WIDTH: usize = 50;
+    let (filled, percent) = match total_us.filter(|total| *total > 0) {
+        Some(total) => {
+            let pct = (current_us.min(total) * 100 / total) as usize;
+            (pct * WIDTH / 100, format!("{pct}%"))
+        }
+        None => (0, "..%".to_string()),
+    };
+    print!(
+        "\rConverting to MP4: [{}{}] {}",
+        "#".repeat(filled),
+        " ".repeat(WIDTH - filled),
+        percent
+    );
+    let _ = std::io::stdout().flush();
 }
 
 async fn print_movie_plot(client: &EinthusanClient, movie_page_url: &str) -> Result<(), AppError> {
@@ -206,4 +280,20 @@ async fn print_movie_plot(client: &EinthusanClient, movie_page_url: &str) -> Res
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ffmpeg_duration;
+
+    #[test]
+    fn parses_ffmpeg_duration_line() {
+        let line = "  Duration: 01:02:03.45, start: 0.000000, bitrate: 867 kb/s";
+        assert_eq!(
+            parse_ffmpeg_duration(line),
+            Some((3600 + 120 + 3) * 1_000_000 + 450_000)
+        );
+        assert_eq!(parse_ffmpeg_duration("  Duration: N/A"), None);
+        assert_eq!(parse_ffmpeg_duration("frame= 42"), None);
+    }
 }
