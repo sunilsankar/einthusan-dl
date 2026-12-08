@@ -68,7 +68,7 @@ fn test_cli_version_includes_release() {
         .expect_err("--version should exit without requiring a movie URL");
     let output = error.to_string();
 
-    assert!(output.contains("einthusan-dl 2.0.2"));
+    assert!(output.contains(&format!("einthusan-dl {}", env!("CARGO_PKG_VERSION"))));
 }
 
 #[test]

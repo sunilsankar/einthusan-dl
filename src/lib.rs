@@ -165,10 +165,10 @@ fn ffmpeg_available() -> bool {
 }
 
 fn remux_ts_to_mp4(ts_path: &str, mp4_path: &str) -> Result<bool, AppError> {
-    let base = ["-y", "-i", ts_path, "-c", "copy"];
+    let base: &[&str] = &["-y", "-i", ts_path, "-c", "copy"];
 
     let status = Command::new("ffmpeg")
-        .args(&base)
+        .args(base)
         .args([
             "-bsf:a",
             "aac_adtstoasc",
@@ -191,7 +191,7 @@ fn remux_ts_to_mp4(ts_path: &str, mp4_path: &str) -> Result<bool, AppError> {
     // AAC in MPEG-TS needs the adts->asc filter for valid MP4; retry without it
     // (e.g. non-AAC audio) so any stream can still be remuxed.
     Command::new("ffmpeg")
-        .args(&base)
+        .args(base)
         .args(["-hide_banner", "-loglevel", "error", mp4_path])
         .status()
         .map(|s| s.success())
