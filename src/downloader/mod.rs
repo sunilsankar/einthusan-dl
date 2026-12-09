@@ -36,7 +36,7 @@ impl DownloaderKind {
             // HLS playlists always use the native engine: wget/curl can't concat segments
             let fragments = match self {
                 Self::Native(d) => d.fragments,
-                Self::External(_) => 4,
+                Self::External(_) => 16,
             };
             return NativeDownloader::new(fragments)?
                 .download(url, filename)

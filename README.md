@@ -13,7 +13,7 @@ A fast, standalone movie downloader for [Einthusan][1], rewritten in **Rust** ðŸ
 - **Optional MP4 Remux**: With `ffmpeg` installed, HLS downloads are automatically remuxed to `.mp4` (with a progress bar); without it, you get a playable `.ts` file.
 - **Batch Processing**: Download multiple movie URLs sequentially in one run.
 - **Movie Plot Output**: Use `--plot` to print the plot from the movie page.
-- **Tunable Parallelism**: Use `--fragments <N>` to set the number of concurrent download fragments (default: 4).
+- **Tunable Parallelism**: Use `--fragments <N>` to set the number of concurrent download fragments (default: 16).
 - **Version Information**: Use `--version` to print the release.
 - **Resilient**: Graceful handling of network disconnects and clean partial-file removal on `Ctrl-C`.
 
@@ -64,7 +64,7 @@ einthusan-dl "<movie_url1>" -o
 # Print the movie plot without downloading the movie
 einthusan-dl "<movie_url1>" --plot
 
-# Tune download parallelism (default: 4 fragments)
+# Tune download parallelism (default: 16 fragments)
 einthusan-dl "<movie_url1>" --fragments 8
 
 # Specify log file
@@ -96,6 +96,7 @@ einthusan-dl --version
 - With `ffmpeg` installed, HLS downloads are remuxed to `.mp4`; otherwise saved as `.ts`.
 - Progress bar for HLS downloads (percent by segment count, plus size and speed).
 - MP4 remux with ffmpeg shows a progress bar (and falls back to keeping the `.ts` if ffmpeg is missing).
+- Bump default `--fragments` from 4 to 16 for faster parallel downloads.
 
 ### v2.0.2
 

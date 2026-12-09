@@ -10,7 +10,7 @@ fn test_cli_minimal_args() {
     assert!(!args.overwrite);
     assert!(!args.skip_download);
     assert!(!args.plot);
-    assert_eq!(args.fragments, 4);
+    assert_eq!(args.fragments, 16);
     assert_eq!(args.path, "");
     assert!(args.wget.is_none());
     assert!(args.curl.is_none());

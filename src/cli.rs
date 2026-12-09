@@ -43,10 +43,10 @@ pub struct Args {
     #[arg(long = "plot", default_value_t = false)]
     pub plot: bool,
 
-    /// Number of parallel download fragments (default: 4)
+    /// Number of parallel download fragments (default: 16)
     #[arg(
         long = "fragments",
-        default_value_t = 4,
+        default_value_t = 16,
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
     )]
     pub fragments: usize,

@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
   `.ts` with a hint to install ffmpeg.
 - Progress bar for HLS downloads (percent by segment count, plus size and speed).
 - MP4 remux with ffmpeg shows a progress bar (and falls back to keeping the `.ts` if ffmpeg is missing).
+- Bump default `--fragments` from 4 to 16 for faster parallel downloads.
 
 ## [2.0.2] - 2026-11-23
 
