@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0.4] - 2026-12-18
+
+- Fix: surface `ffmpeg` exit status and trailing `stderr` error lines when MP4 remux fails instead of failing silently.
+- Fix: remove partial `.mp4` files left behind after a failed `ffmpeg` remux so subsequent runs do not report them as already downloaded.
+
 ## [2.0.3] - 2026-12-08
 
 - Fix: Einthusan is HLS-only now — the player endpoint no longer returns an MP4 link.
@@ -26,6 +31,7 @@ All notable changes to this project will be documented in this file.
 - Add `--version` flag.
 - Security: update `url` to 2.5.9 (fixes RUSTSEC-2026-0592).
 
+[2.0.4]: https://github.com/sunilsankar/einthusan-dl/compare/v2.0.3...v2.0.4
 [2.0.3]: https://github.com/sunilsankar/einthusan-dl/compare/v2.0.2...v2.0.3
 [2.0.2]: https://github.com/sunilsankar/einthusan-dl/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/sunilsankar/einthusan-dl/compare/v2.0.0...v2.0.1

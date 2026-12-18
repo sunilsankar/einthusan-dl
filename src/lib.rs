@@ -7,8 +7,9 @@ pub mod error;
 pub mod logging;
 pub mod scraper;
 
+use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -132,12 +133,18 @@ async fn process_single_movie(
                 if remux {
                     info!("ffmpeg found — converting {download_target} to MP4...");
                     match remux_ts_to_mp4(&download_target, &filename_str) {
-                        Ok(true) => {
+                        Ok(None) => {
                             fs::remove_file(&download_target)?;
                             info!("Remuxed MPEG-TS to {}", filename_str);
                         }
-                        Ok(false) => warn!("ffmpeg remux failed; keeping {}", download_target),
-                        Err(e) => warn!("ffmpeg remux failed: {e}; keeping {}", download_target),
+                        Ok(Some(reason)) => {
+                            let _ = fs::remove_file(&filename_str);
+                            warn!("ffmpeg remux failed ({reason}); keeping {}", download_target);
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&filename_str);
+                            warn!("ffmpeg remux failed: {e}; keeping {}", download_target);
+                        }
                     }
                 }
                 info!(
@@ -168,11 +175,13 @@ fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
-fn remux_ts_to_mp4(ts_path: &str, mp4_path: &str) -> Result<bool, AppError> {
+fn remux_ts_to_mp4(ts_path: &str, mp4_path: &str) -> Result<Option<String>, AppError> {
     let base: &[&str] = &["-y", "-i", ts_path, "-c", "copy"];
 
-    if run_ffmpeg(base, &["-bsf:a", "aac_adtstoasc"], mp4_path)? {
-        return Ok(true);
+    if let Some(reason) = run_ffmpeg(base, &["-bsf:a", "aac_adtstoasc"], mp4_path)? {
+        debug!("ffmpeg remux with aac_adtstoasc failed ({reason}); retrying without bitstream filter");
+    } else {
+        return Ok(None);
     }
 
     // AAC in MPEG-TS needs the adts->asc filter for valid MP4; retry without it
@@ -180,9 +189,9 @@ fn remux_ts_to_mp4(ts_path: &str, mp4_path: &str) -> Result<bool, AppError> {
     run_ffmpeg(base, &[], mp4_path)
 }
 
-fn run_ffmpeg(base: &[&str], extra: &[&str], mp4_path: &str) -> Result<bool, AppError> {
-    // -progress pipe:1 -> out_time_us on stdout; Duration comes from stderr.
-    // -loglevel info is required for the Duration line; stderr is drained silently.
+fn run_ffmpeg(base: &[&str], extra: &[&str], mp4_path: &str) -> Result<Option<String>, AppError> {
+    // -progress pipe:1 -> out_time_us on stdout; Duration and errors come from stderr.
+    // -loglevel info is required for the Duration line; -nostats avoids progress spam on stderr.
     let mut child = Command::new("ffmpeg")
         .args(base)
         .args(extra)
@@ -190,6 +199,7 @@ fn run_ffmpeg(base: &[&str], extra: &[&str], mp4_path: &str) -> Result<bool, App
             "-hide_banner",
             "-loglevel",
             "info",
+            "-nostats",
             "-progress",
             "pipe:1",
             mp4_path,
@@ -209,16 +219,7 @@ fn run_ffmpeg(base: &[&str], extra: &[&str], mp4_path: &str) -> Result<bool, App
         .stderr
         .take()
         .ok_or_else(|| AppError::Io(std::io::Error::other("ffmpeg stderr pipe missing")))?;
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stderr);
-        let mut line = String::new();
-        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-            if let Some(total_us) = parse_ffmpeg_duration(&line) {
-                let _ = total_tx.send(total_us);
-            }
-            line.clear();
-        }
-    });
+    let stderr_handle = thread::spawn(move || drain_ffmpeg_stderr(stderr, total_tx));
 
     let stdout = child
         .stdout
@@ -237,7 +238,37 @@ fn run_ffmpeg(base: &[&str], extra: &[&str], mp4_path: &str) -> Result<bool, App
     }
     let status = child.wait().map_err(AppError::Io)?;
     println!();
-    Ok(status.success())
+    let stderr_tail = stderr_handle.join().unwrap_or_default();
+    if status.success() {
+        Ok(None)
+    } else if stderr_tail.is_empty() {
+        Ok(Some(format!("exit {status}")))
+    } else {
+        Ok(Some(format!("exit {status}: {stderr_tail}")))
+    }
+}
+
+fn drain_ffmpeg_stderr<R: Read>(stderr: R, total_tx: mpsc::Sender<u64>) -> String {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::new();
+    let mut tail: VecDeque<String> = VecDeque::with_capacity(5);
+    while reader.read_until(b'\n', &mut buf).unwrap_or(0) > 0 {
+        let chunk = String::from_utf8_lossy(&buf);
+        for part in chunk.split('\r') {
+            let trimmed = part.trim_end_matches('\n');
+            if let Some(total_us) = parse_ffmpeg_duration(trimmed) {
+                let _ = total_tx.send(total_us);
+            }
+            if !trimmed.trim().is_empty() {
+                if tail.len() == 5 {
+                    tail.pop_front();
+                }
+                tail.push_back(trimmed.trim().to_string());
+            }
+        }
+        buf.clear();
+    }
+    tail.into_iter().collect::<Vec<_>>().join(" | ")
 }
 
 fn parse_ffmpeg_duration(line: &str) -> Option<u64> {
@@ -284,7 +315,8 @@ async fn print_movie_plot(client: &EinthusanClient, movie_page_url: &str) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ffmpeg_duration;
+    use super::{drain_ffmpeg_stderr, parse_ffmpeg_duration};
+    use std::sync::mpsc;
 
     #[test]
     fn parses_ffmpeg_duration_line() {
@@ -295,5 +327,17 @@ mod tests {
         );
         assert_eq!(parse_ffmpeg_duration("  Duration: N/A"), None);
         assert_eq!(parse_ffmpeg_duration("frame= 42"), None);
+    }
+
+    #[test]
+    fn drains_ffmpeg_stderr_duration_and_error_tail() {
+        let raw = b"Input #0, mpegts\n  Duration: 00:00:10.00, start: 0.0\nline1\rline2\n\xffbadutf8\nNo space left on device\nConversion failed!\n";
+        let (tx, rx) = mpsc::channel();
+        let tail = drain_ffmpeg_stderr(&raw[..], tx);
+        assert_eq!(rx.try_recv(), Ok(10_000_000));
+        assert_eq!(
+            tail,
+            "line1 | line2 | \u{fffd}badutf8 | No space left on device | Conversion failed!"
+        );
     }
 }
